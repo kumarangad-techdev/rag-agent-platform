@@ -2,12 +2,26 @@ services:
   app:
     build: .
     ports:
-      - "127.0.0.1:8000:8000" # loopback only: this app has no authentication
+      - "127.0.0.1:8000:8000" # bind locally; terminate TLS at a reverse proxy
     env_file:
       - path: .env
         required: false
+    environment:
+      RAG_ENVIRONMENT: production
+      RAG_ACCESS_TOKEN: ${RAG_ACCESS_TOKEN:?Set a 32+ character RAG_ACCESS_TOKEN in .env}
+      RAG_TRUSTED_HOSTS: '${RAG_TRUSTED_HOSTS:-["localhost","127.0.0.1"]}'
+      RAG_DATA_DIR: /data/rag
     volumes:
       - ragdata:/data # ChromaDB, sample SQLite database and the Hugging Face model cache
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   ragdata:

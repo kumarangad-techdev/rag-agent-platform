@@ -66,8 +66,23 @@ export interface ChatTurn {
   content: string;
 }
 
+let accessToken: string | null = null;
+
+export function setAccessToken(token: string | null) {
+  accessToken = token;
+}
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
+  const headers = new Headers(init?.headers);
+  if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
+  const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try {
@@ -77,7 +92,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* not JSON */
     }
-    throw new Error(detail);
+    if (response.status === 401) {
+      accessToken = null;
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("rag:auth-required"));
+    }
+    throw new ApiError(detail, response.status);
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
 }

@@ -2,6 +2,11 @@
 
 What was actually checked for this revision, and what was not.
 
+The results below record validation of the repository before the production-hardening changes in
+this working tree. The new token authentication, upload request limits, probe endpoints, login UI
+and Docker security settings have not been run through the test suite or a Docker build here.
+Review and run the checks below against the updated tree before deploying it.
+
 ## Checked (Linux, Python 3.12, Node 22)
 
 | Check | Result |

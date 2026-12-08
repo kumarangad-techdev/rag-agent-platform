@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import asdict
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import __version__
 from ..agent.graph import Agent
@@ -53,13 +57,77 @@ def create_app(
     agent = Agent(tools, chat_model, settings.agent_max_steps)
 
     app = FastAPI(title="RAG Agent Platform", version=__version__)
+    if "*" not in settings.trusted_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts)
+    app.state.settings, app.state.rag, app.state.agent = settings, rag, agent
+
+    @app.middleware("http")
+    async def secure_api(request: Request, call_next):
+        path = request.url.path
+        token = settings.access_token_value
+        if token and (path == "/api" or path.startswith("/api/")) and request.method != "OPTIONS":
+            scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+            valid_token = secrets.compare_digest(supplied.encode(), token.encode())
+            if scheme.lower() != "bearer" or not valid_token:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "A valid access token is required."},
+                    headers={
+                        "WWW-Authenticate": "Bearer",
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                        "Referrer-Policy": "no-referrer",
+                        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+                        "Cache-Control": "no-store",
+                    },
+                )
+
+        if path == "/api/documents" and request.method == "POST":
+            content_length = request.headers.get("content-length")
+            body_limit = settings.max_upload_total_mb * 1024 * 1024 + 1024 * 1024
+            if content_length and content_length.isdecimal() and int(content_length) > body_limit:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": "Upload request exceeds the configured total file size limit."
+                    },
+                    headers={
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                        "Referrer-Policy": "no-referrer",
+                        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+                        "Cache-Control": "no-store",
+                    },
+                )
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if path == "/api" or path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    # Keep CORS outside the auth middleware so browser clients can read 401 responses.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["*"],
     )
-    app.state.settings, app.state.rag, app.state.agent = settings, rag, agent
+
+    @app.get("/healthz", include_in_schema=False)
+    def liveness() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    def readiness() -> dict[str, str]:
+        try:
+            store.count()
+        except Exception:
+            raise HTTPException(503, "Storage unavailable.") from None
+        return {"status": "ok"}
 
     @app.exception_handler(ProviderError)
     async def _provider_error(_: Request, exc: ProviderError) -> JSONResponse:
@@ -87,24 +155,61 @@ def create_app(
     def list_documents() -> list[dict]:
         return rag.list_documents()
 
-    @app.post("/api/documents", response_model=list[IngestResponse])
-    async def upload(files: list[UploadFile] = File(...)) -> list[IngestResponse]:
+    @app.post(
+        "/api/documents",
+        response_model=list[IngestResponse],
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "files": {
+                                    "type": "array",
+                                    "items": {"type": "string", "format": "binary"},
+                                }
+                            },
+                            "required": ["files"],
+                        }
+                    }
+                },
+            }
+        },
+    )
+    async def upload(request: Request) -> list[IngestResponse]:
         limit = settings.max_upload_mb * 1024 * 1024
+        total_limit = settings.max_upload_total_mb * 1024 * 1024
         results: list[IngestResponse] = []
-        for upload_file in files:
-            name = upload_file.filename or "document"
-            data = await upload_file.read(limit + 1)
-            if len(data) > limit:
-                results.append(
-                    IngestResponse(
-                        filename=name, error=f"File is larger than {settings.max_upload_mb} MB."
-                    )
+        async with request.form(max_files=settings.max_upload_files, max_fields=0) as form:
+            files = form.getlist("files")
+            if not files:
+                raise HTTPException(422, "Upload at least one file in the 'files' field.")
+            total_size = sum(getattr(item, "size", 0) or 0 for item in files)
+            if total_size > total_limit:
+                raise HTTPException(
+                    413,
+                    f"Combined upload is larger than {settings.max_upload_total_mb} MB.",
                 )
-                continue
-            try:
-                results.append(IngestResponse(**asdict(rag.ingest(name, data))))
-            except IngestError as exc:
-                results.append(IngestResponse(filename=name, error=str(exc)))
+            for upload_file in files:
+                if not isinstance(upload_file, UploadFile):
+                    raise HTTPException(422, "Every 'files' field must contain a file upload.")
+                name = upload_file.filename or "document"
+                data = await upload_file.read(limit + 1)
+                if len(data) > limit:
+                    results.append(
+                        IngestResponse(
+                            filename=name,
+                            error=f"File is larger than {settings.max_upload_mb} MB.",
+                        )
+                    )
+                    continue
+                try:
+                    result = await run_in_threadpool(rag.ingest, name, data)
+                    results.append(IngestResponse(**asdict(result)))
+                except IngestError as exc:
+                    results.append(IngestResponse(filename=name, error=str(exc)))
         return results
 
     @app.post("/api/documents/samples", response_model=list[IngestResponse])

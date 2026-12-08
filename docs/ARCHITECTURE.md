@@ -81,6 +81,12 @@ START → planner ──(tool calls?)──▶ tools ──▶ planner … ─�
 | POST | `/api/qa` | `{question, top_k?, doc_ids?}` → answer, sources, warnings |
 | POST | `/api/agent` | `{message, history?}` → answer and tool steps |
 
+When `RAG_ACCESS_TOKEN` is configured, all `/api` routes require
+`Authorization: Bearer <token>`. Production mode requires the token and an explicit
+`RAG_TRUSTED_HOSTS` list. `/healthz` and `/readyz` are unauthenticated minimal probes;
+`/readyz` checks the local Chroma collection. Production container configuration and operating
+limits are described in [PRODUCTION.md](PRODUCTION.md).
+
 Interactive docs: `http://127.0.0.1:8000/docs`.
 
 Example:

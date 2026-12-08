@@ -8,13 +8,14 @@ query a database.
 retrieval, and the real LangGraph agent graph with a transparent rule-based planner. Optional
 OpenAI or Anthropic mode adds generated, cited answers and free-form tool use.
 
-This repository contains an independent portfolio application with fictional sample data. It
-does not contain employer source code or customer data, and it makes no claims about production
-performance.
+This repository contains an independent application with fictional sample data. It does not
+contain employer source code or customer data. It is a single-node deployment: the production
+profile adds shared-token authentication and container hardening, but does not provide user
+accounts, multi-node storage or a managed high-availability setup.
 
 | Document Q&A | Tool agent |
-|---|---|
-| ![Document Q&A](docs/screenshots/document-qa.png) | ![Tool agent](docs/screenshots/tool-agent.png) |
+| --- | --- |
+| ![Document Q&A screenshot](./docs/screenshots/document-qa.png) | ![Tool agent screenshot](./docs/screenshots/tool-agent.png) |
 
 ## Start here
 
@@ -81,7 +82,8 @@ then open <http://localhost:5173>.
 | Failure handling | Provider errors, tool errors and step-limit overruns are reported explicitly |
 | Backend | FastAPI with typed request/response models; serves the built UI |
 | UI | React + TypeScript (Vite): uploads, document list, cited answers, agent chat with tool-step cards |
-| Packaging | Dockerfile (multi-stage, CPU PyTorch), Docker Compose, GitHub Actions CI |
+| API access | Optional shared bearer token; required in production mode and entered through the UI |
+| Packaging | Non-root multi-stage Docker image, read-only container root, health probe, persistent data volume, GitHub Actions CI |
 
 Details and diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -147,19 +149,44 @@ wheel build and the UI tests and build on every push. See
   sample bookshop database in `.ragdata/sample_store.sqlite3`). Set `RAG_DATA_DIR` to change it.
 * Switching embedding models with existing data is refused; delete `.ragdata/chroma` and
   re-upload.
-* Uploads are limited to 10 MB per file (`RAG_MAX_UPLOAD_MB`). There is no OCR for scanned PDFs.
-* There is no authentication. Keep the app on your own machine; the Docker port mapping is
-  loopback-only.
+* Uploads are limited to 10 MB per file and 25 MB per request by default. Configure
+  `RAG_MAX_UPLOAD_MB`, `RAG_MAX_UPLOAD_TOTAL_MB` and `RAG_MAX_UPLOAD_FILES` to adjust those limits.
+  There is no OCR for scanned PDFs.
+* Local Python mode defaults to development and has no authentication. It binds to `127.0.0.1`;
+  do not expose that mode to a network.
+* Production mode requires a shared `RAG_ACCESS_TOKEN` of at least 32 characters and explicit
+  `RAG_TRUSTED_HOSTS`. The UI keeps the token in memory only. Anyone holding it can read, upload
+  and delete every indexed document; there are no individual accounts or roles.
 
 ## Docker
+
+Docker Compose runs the production profile. Create a local environment file and generate a strong
+token before starting it:
+
+```bash
+cp .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Put the generated value in `RAG_ACCESS_TOKEN` in `.env`. Set `RAG_TRUSTED_HOSTS` to a JSON list
+containing the hostname users will access plus the local health-check hosts, for example
+`RAG_TRUSTED_HOSTS=["rag.example.com","127.0.0.1","localhost"]`.
+Then start the service:
 
 ```bash
 docker compose up --build
 ```
 
-Then open <http://127.0.0.1:8000>. Data and the model cache persist in the `ragdata` volume.
-Docker was not available for validation when this revision was written; the Python quickstart is
-the verified path.
+The app is bound to `127.0.0.1:8000`; put a TLS reverse proxy on the same host and forward the
+original `Host` header. The app itself does not terminate TLS. Enter the access token in the UI
+when prompted. Data and the embedding-model cache persist in the `ragdata` volume. The root
+filesystem is read-only, the process runs as an unprivileged user, and `/readyz` backs the
+container health check. See [docs/PRODUCTION.md](docs/PRODUCTION.md) for deployment, backups,
+token rotation and the single-instance operating model.
+
+The Docker production configuration was not validated in this environment. The recorded Python,
+UI and CI checks are from before the production-hardening changes; see
+[docs/VERIFICATION.md](docs/VERIFICATION.md) for that boundary.
 
 ## Portfolio wording
 
